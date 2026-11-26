@@ -1,4 +1,4 @@
-//! Custom Mechvibes: play mechanical keyboard sounds on every key press.
+//! Custom Mechvibes: play mechanical keyboard sounds on key press (and release, if the pack has it).
 //! Usage: custom-mechvibes [PACK] [VOLUME 0.0-1.0]
 //! PACK is a folder name inside ./packs or a path to a Mechvibes sound pack (config.json, v1 or v2).
 //! Without it, the first pack in ./packs is used; if there is none, a synthetic click.
@@ -11,10 +11,11 @@ use std::collections::{HashMap, HashSet};
 use std::{env, fs, fs::File, io::BufReader, path::Path};
 
 type Clip = SamplesBuffer<i16>;
+type Sound = (Clip, Option<Clip>); // (key-down, key-up)
 
 struct Pack {
-    clips: HashMap<&'static str, Clip>, // keyed by KeyboardEvent.code name ("KeyA", "Space"...)
-    fallback: Vec<Clip>,                // used for keys the pack does not define
+    clips: HashMap<&'static str, Sound>, // keyed by KeyboardEvent.code name ("KeyA", "Space"...)
+    fallback: Vec<Sound>,                // used for keys the pack does not define
 }
 
 /// (rdev key, Mechvibes v1 keycode = libuiohook scancode, Mechvibes v2 name = KeyboardEvent.code)
@@ -70,11 +71,18 @@ fn key_name(k: &str) -> Option<&'static str> {
     KEYS.iter().find(|(_, c, n)| *n == k || Some(*c) == code).map(|(_, _, n)| *n)
 }
 
-/// Returns (start_ms, end_ms). v1: [start, duration]; v2: {"timing": [[start, end], ...]} (only key-down used).
-fn range(def: &Value, v2: bool) -> Option<(f64, f64)> {
-    let pair = if v2 { &def["timing"][0] } else { def };
-    let (a, b) = (pair[0].as_f64()?, pair[1].as_f64()?);
-    Some(if v2 { (a, b) } else { (a, a + b) })
+type Range = (f64, f64);
+
+/// Returns (key-down, key-up) as (start_ms, end_ms). v1: [start, duration], no key-up;
+/// v2: {"timing": [[start, end], [start, end]?]}.
+fn range(def: &Value, v2: bool) -> Option<(Range, Option<Range>)> {
+    let pair = |p: &Value| Some((p[0].as_f64()?, p[1].as_f64()?));
+    if v2 {
+        Some((pair(&def["timing"][0])?, pair(&def["timing"][1])))
+    } else {
+        let (a, b) = pair(def)?;
+        Some(((a, a + b), None))
+    }
 }
 
 /// Sound file for a multi-type define. v1: "file.wav"; v2: {"audio_file": "file.wav"} (best guess at v2 multi).
@@ -94,20 +102,23 @@ fn load_pack(dir: &Path) -> Pack {
         for (k, def) in defines {
             if let (Some(name), Some(file)) = (key_name(k), multi_file(def)) {
                 let (s, ch, rate) = decode(&dir.join(file));
-                clips.insert(name, SamplesBuffer::new(ch, rate, s));
+                // shortcut: no key-up for multi packs, format of their release file unknown.
+                clips.insert(name, (SamplesBuffer::new(ch, rate, s), None));
             }
         }
     } else {
         let file = cfg[if v2 { "audio_file" } else { "sound" }].as_str().expect("config.json: no audio file");
         let (s, ch, rate) = decode(&dir.join(file));
         for (k, def) in defines {
-            if let (Some(name), Some((a, b))) = (key_name(k), range(def, v2)) {
-                clips.insert(name, SamplesBuffer::new(ch, rate, slice(&s, ch, rate, a, b)));
+            if let (Some(name), Some((down, up))) = (key_name(k), range(def, v2)) {
+                let clip = |(a, b): Range| SamplesBuffer::new(ch, rate, slice(&s, ch, rate, a, b));
+                clips.insert(name, (clip(down), up.map(clip)));
             }
         }
     }
     assert!(!clips.is_empty(), "sound pack defines no sounds");
-    println!("Loaded pack '{}' ({} keys)", cfg["name"].as_str().unwrap_or("?"), clips.len());
+    let ups = clips.values().filter(|c| c.1.is_some()).count();
+    println!("Loaded pack '{}' ({} keys, {ups} with release sound)", cfg["name"].as_str().unwrap_or("?"), clips.len());
     let fallback = clips.values().cloned().collect();
     Pack { clips, fallback }
 }
@@ -147,7 +158,7 @@ fn main() {
         Some(dir) => load_pack(&dir),
         None => {
             println!("No pack in {}, using synthetic click.", packs.display());
-            Pack { clips: HashMap::new(), fallback: (0..8).map(synth_click).collect() }
+            Pack { clips: HashMap::new(), fallback: (0..8).map(|i| (synth_click(i), None)).collect() }
         }
     };
 
@@ -156,16 +167,21 @@ fn main() {
     println!("Listening... (Ctrl+C to quit). macOS: grant Accessibility/Input Monitoring to your terminal.");
 
     // rdev::listen must run on the main thread on macOS.
+    let sound = move |k: Key| {
+        let idx = KEYS.iter().position(|(key, _, _)| *key == k);
+        idx.and_then(|i| pack.clips.get(KEYS[i].2))
+            .unwrap_or(&pack.fallback[idx.unwrap_or(0) % pack.fallback.len()])
+            .clone()
+    };
+    let play = move |c: Clip| {
+        let _ = handle.play_raw(c.amplify(volume).convert_samples());
+    };
     listen(move |ev| match ev.event_type {
-        EventType::KeyPress(k) if held.insert(k) => {
-            let idx = KEYS.iter().position(|(key, _, _)| *key == k);
-            let clip = idx
-                .and_then(|i| pack.clips.get(KEYS[i].2))
-                .unwrap_or(&pack.fallback[idx.unwrap_or(0) % pack.fallback.len()]);
-            let _ = handle.play_raw(clip.clone().amplify(volume).convert_samples());
-        }
-        EventType::KeyRelease(k) => {
-            held.remove(&k);
+        EventType::KeyPress(k) if held.insert(k) => play(sound(k).0),
+        EventType::KeyRelease(k) if held.remove(&k) => {
+            if let Some(up) = sound(k).1 {
+                play(up);
+            }
         }
         _ => {}
     })
@@ -186,8 +202,12 @@ mod tests {
 
     #[test]
     fn v1_and_v2_formats() {
-        assert_eq!(range(&json!([100, 50]), false), Some((100.0, 150.0)));
-        assert_eq!(range(&json!({"timing": [[100, 150]]}), true), Some((100.0, 150.0)));
+        assert_eq!(range(&json!([100, 50]), false), Some(((100.0, 150.0), None)));
+        assert_eq!(range(&json!({"timing": [[100, 150]]}), true), Some(((100.0, 150.0), None)));
+        assert_eq!(
+            range(&json!({"timing": [[100, 150], [150, 200]]}), true),
+            Some(((100.0, 150.0), Some((150.0, 200.0))))
+        );
         assert_eq!(key_name("30"), Some("KeyA"));
         assert_eq!(key_name("KeyA"), Some("KeyA"));
         assert_eq!(key_name("Nope"), None);

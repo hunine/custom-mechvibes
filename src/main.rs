@@ -1,14 +1,17 @@
 //! Custom Mechvibes: play mechanical keyboard sounds on key press (and release, if the pack has it).
-//! Usage: custom-mechvibes [PACK] [VOLUME 0.0-1.0]
+//! Usage: custom-mechvibes [PACK] [VOLUME 0.0-1.0] [MOUSE_PACK]
 //! PACK is a folder name inside ./packs or a path to a Mechvibes sound pack (config.json, v1 or v2).
-//! Without it, the first pack in ./packs is used; if there is none, a synthetic click.
+//! Without it, the first keyboard pack in ./packs is used; if there is none, a synthetic click.
+//! MOUSE_PACK is a v2 pack with "soundpack_type": "Mouse"; without it, the first one in ./packs.
+//! With no mouse pack, mouse buttons borrow a key's sound and the wheel is silent.
 
-use rdev::{EventType, Key, listen};
+use rdev::{Button, EventType, Key, listen};
 use rodio::buffer::SamplesBuffer;
 use rodio::{Decoder, OutputStream, Source};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::{env, fs, fs::File, io::BufReader, path::Path};
+use std::time::{Duration, Instant};
+use std::{env, fs, fs::File, io::BufReader, path::{Path, PathBuf}};
 
 type Clip = SamplesBuffer<i16>;
 type Sound = (Clip, Option<Clip>); // (key-down, key-up)
@@ -52,6 +55,27 @@ const KEYS: &[(Key, u32, &str)] = {
     ]
 };
 
+/// Mechvibes v2 mouse definition names.
+const MOUSE: &[&str] = &["MouseLeft", "MouseRight", "MouseMiddle", "MouseWheelUp", "MouseWheelDown"];
+
+fn mouse_name(b: Button) -> Option<&'static str> {
+    match b {
+        Button::Left => Some("MouseLeft"),
+        Button::Right => Some("MouseRight"),
+        Button::Middle => Some("MouseMiddle"),
+        Button::Unknown(_) => None,
+    }
+}
+
+/// Key whose sound a mouse button borrows when there is no mouse pack (left/right on home row so they differ, others on Space).
+fn mouse_key(b: Button) -> Key {
+    match b {
+        Button::Left => Key::KeyF,
+        Button::Right => Key::KeyJ,
+        _ => Key::Space,
+    }
+}
+
 fn decode(path: &Path) -> (Vec<i16>, u16, u32) {
     let file = File::open(path).unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
     let dec = Decoder::new(BufReader::new(file)).unwrap_or_else(|e| panic!("decode {}: {e}", path.display()));
@@ -69,6 +93,7 @@ fn slice(samples: &[i16], ch: u16, rate: u32, start_ms: f64, end_ms: f64) -> Vec
 fn key_name(k: &str) -> Option<&'static str> {
     let code: Option<u32> = k.parse().ok();
     KEYS.iter().find(|(_, c, n)| *n == k || Some(*c) == code).map(|(_, _, n)| *n)
+        .or_else(|| MOUSE.iter().find(|n| **n == k).copied())
 }
 
 type Range = (f64, f64);
@@ -90,9 +115,29 @@ fn multi_file(def: &Value) -> Option<&str> {
     def.as_str().or_else(|| def["audio_file"].as_str())
 }
 
+fn read_config(dir: &Path) -> Value {
+    serde_json::from_str(&fs::read_to_string(dir.join("config.json")).expect("read config.json"))
+        .expect("parse config.json")
+}
+
+/// `arg` as a path or a name inside `packs`; without it, the first pack there of the wanted kind.
+fn pick(arg: Option<&String>, packs: &Path, mouse: bool) -> Option<PathBuf> {
+    match arg {
+        Some(a) if Path::new(a).is_dir() => Some(PathBuf::from(a)),
+        Some(a) => Some(packs.join(a)),
+        None => {
+            let mut dirs: Vec<_> = fs::read_dir(packs).ok()?.flatten().map(|e| e.path())
+                .filter(|p| p.join("config.json").is_file())
+                .filter(|p| (read_config(p)["soundpack_type"] == "Mouse") == mouse)
+                .collect();
+            dirs.sort();
+            dirs.into_iter().next()
+        }
+    }
+}
+
 fn load_pack(dir: &Path) -> Pack {
-    let cfg: Value = serde_json::from_str(&fs::read_to_string(dir.join("config.json")).expect("read config.json"))
-        .expect("parse config.json");
+    let cfg = read_config(dir);
     let v2 = cfg.get("definitions").is_some();
     let defines = cfg[if v2 { "definitions" } else { "defines" }].as_object().expect("config.json: no key definitions");
     let method = if v2 { &cfg["definition_method"] } else { &cfg["key_define_type"] };
@@ -145,22 +190,15 @@ fn main() {
     let volume: f32 = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(0.8);
     // shortcut: packs dir is baked in at compile time, fine since this only runs on this machine.
     let packs = Path::new(env!("CARGO_MANIFEST_DIR")).join("packs");
-    let dir = match args.get(1) {
-        Some(a) if Path::new(a).is_dir() => Some(Path::new(a).to_path_buf()),
-        Some(a) => Some(packs.join(a)), // pack name inside ./packs
-        None => fs::read_dir(&packs).ok().and_then(|rd| {
-            let mut dirs: Vec<_> = rd.flatten().map(|e| e.path()).filter(|p| p.join("config.json").is_file()).collect();
-            dirs.sort();
-            dirs.into_iter().next()
-        }),
-    };
-    let pack = match dir {
+    let mouse: Option<&'static Pack> = pick(args.get(3), &packs, true).map(|d| &*Box::leak(Box::new(load_pack(&d))));
+    let pack = match pick(args.get(1), &packs, false) {
         Some(dir) => load_pack(&dir),
         None => {
             println!("No pack in {}, using synthetic click.", packs.display());
             Pack { clips: HashMap::new(), fallback: (0..8).map(|i| (synth_click(i), None)).collect() }
         }
     };
+    let pack: &'static Pack = Box::leak(Box::new(pack)); // lives for the whole program; lets closures share it
 
     let (_stream, handle) = OutputStream::try_default().expect("no audio output device");
     let mut held = HashSet::new(); // ignore OS auto-repeat while a key is held
@@ -173,6 +211,11 @@ fn main() {
             .unwrap_or(&pack.fallback[idx.unwrap_or(0) % pack.fallback.len()])
             .clone()
     };
+    let mouse_sound = move |name: &str, borrow: Option<Key>| match mouse {
+        Some(m) => m.clips.get(name).cloned(),
+        None => borrow.map(sound),
+    };
+    let mut last_wheel = Instant::now() - Duration::from_secs(1);
     let play = move |c: Clip| {
         let _ = handle.play_raw(c.amplify(volume).convert_samples());
     };
@@ -183,9 +226,27 @@ fn main() {
                 play(up);
             }
         }
+        // mouse buttons don't auto-repeat, so no `held` check needed
+        EventType::ButtonPress(b) => {
+            if let Some(s) = mouse_sound(mouse_name(b).unwrap_or(""), Some(mouse_key(b))) {
+                play(s.0);
+            }
+        }
+        EventType::ButtonRelease(b) => {
+            if let Some(up) = mouse_sound(mouse_name(b).unwrap_or(""), Some(mouse_key(b))).and_then(|s| s.1) {
+                play(up);
+            }
+        }
+        // throttled: trackpads and free-spin wheels send a flood of tiny scroll events
+        EventType::Wheel { delta_y, .. } if delta_y != 0 && last_wheel.elapsed() >= Duration::from_millis(40) => {
+            last_wheel = Instant::now();
+            if let Some(s) = mouse_sound(if delta_y > 0 { "MouseWheelUp" } else { "MouseWheelDown" }, None) {
+                play(s.0);
+            }
+        }
         _ => {}
     })
-    .expect("cannot listen to keyboard (missing Accessibility permission?)");
+    .expect("cannot listen to keyboard/mouse (missing Accessibility permission?)");
 }
 
 #[cfg(test)]
@@ -211,5 +272,6 @@ mod tests {
         assert_eq!(key_name("30"), Some("KeyA"));
         assert_eq!(key_name("KeyA"), Some("KeyA"));
         assert_eq!(key_name("Nope"), None);
+        assert_eq!(key_name("MouseLeft"), Some("MouseLeft"));
     }
 }

@@ -4,6 +4,7 @@
 //! Without it, the first keyboard pack in ./packs is used; if there is none, a synthetic click.
 //! MOUSE_PACK is a v2 pack with "soundpack_type": "Mouse"; without it, the first one in ./packs.
 //! With no mouse pack, mouse buttons borrow a key's sound and the wheel is silent.
+//! Any v2 definition may add "volume": 0.0-2.0 to scale that one sound (our extension, default 1.0).
 
 use rdev::{Button, EventType, Key, listen};
 use rodio::buffer::SamplesBuffer;
@@ -115,6 +116,14 @@ fn multi_file(def: &Value) -> Option<&str> {
     def.as_str().or_else(|| def["audio_file"].as_str())
 }
 
+/// Scale samples by the definition's optional "volume" (our extension, not standard Mechvibes; default 1.0).
+fn apply_volume(samples: Vec<i16>, def: &Value) -> Vec<i16> {
+    match def["volume"].as_f64() {
+        Some(v) if v != 1.0 => samples.into_iter().map(|x| (x as f64 * v).clamp(i16::MIN as f64, i16::MAX as f64) as i16).collect(),
+        _ => samples,
+    }
+}
+
 fn read_config(dir: &Path) -> Value {
     serde_json::from_str(&fs::read_to_string(dir.join("config.json")).expect("read config.json"))
         .expect("parse config.json")
@@ -148,7 +157,7 @@ fn load_pack(dir: &Path) -> Pack {
             if let (Some(name), Some(file)) = (key_name(k), multi_file(def)) {
                 let (s, ch, rate) = decode(&dir.join(file));
                 // shortcut: no key-up for multi packs, format of their release file unknown.
-                clips.insert(name, (SamplesBuffer::new(ch, rate, s), None));
+                clips.insert(name, (SamplesBuffer::new(ch, rate, apply_volume(s, def)), None));
             }
         }
     } else {
@@ -156,7 +165,7 @@ fn load_pack(dir: &Path) -> Pack {
         let (s, ch, rate) = decode(&dir.join(file));
         for (k, def) in defines {
             if let (Some(name), Some((down, up))) = (key_name(k), range(def, v2)) {
-                let clip = |(a, b): Range| SamplesBuffer::new(ch, rate, slice(&s, ch, rate, a, b));
+                let clip = |(a, b): Range| SamplesBuffer::new(ch, rate, apply_volume(slice(&s, ch, rate, a, b), def));
                 clips.insert(name, (clip(down), up.map(clip)));
             }
         }
@@ -253,6 +262,13 @@ fn main() {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn volume_scales_and_clamps() {
+        assert_eq!(apply_volume(vec![100, -100], &json!({"volume": 0.5})), vec![50, -50]);
+        assert_eq!(apply_volume(vec![30000], &json!({"volume": 2.0})), vec![i16::MAX]);
+        assert_eq!(apply_volume(vec![7], &json!([0, 10])), vec![7]); // v1 define: no volume
+    }
 
     #[test]
     fn slice_is_frame_aligned_and_clamped() {

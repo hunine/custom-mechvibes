@@ -1,4 +1,6 @@
-# custom-mechvibes
+# Just customizing Mechvibes in my own style
+
+A tiny Rust remix of [Mechvibes](https://mechvibes.com/). Unofficial, just for fun.
 
 Plays mechanical keyboard and mouse sounds as you type. Supports Mechvibes v1 and v2 sound packs
 (key-up sounds and mouse packs included).
@@ -6,17 +8,28 @@ Plays mechanical keyboard and mouse sounds as you type. Supports Mechvibes v1 an
 ## Usage
 
 ```
-custom-mechvibes [PACK] [VOLUME 0.0-1.0] [MOUSE_PACK] [--surround [--trackpad]]
+make run                                              # default pack, default sound
+make run PACK=orange-deluxe VOL=0.8                   # pick a pack and volume
+make run MOUSE=gateron-g-pro-red-mouse                # pick a mouse pack
+make run FLAGS="--surround"                           # surround panning (see below)
+make run FLAGS="--surround --trackpad"
+make packs                                            # list packs in ./packs
 ```
 
-- `PACK`: folder name inside `./packs`, or a path to a pack (`config.json`). Default: the first keyboard pack in `./packs`.
-- `VOLUME`: default `0.8`.
-- `MOUSE_PACK`: a v2 pack with `"soundpack_type": "Mouse"`. Default: the first one in `./packs`.
-- Flags can go anywhere on the command line; positional arguments keep their order.
-
-With `make`: `make run PACK=orange-deluxe VOL=0.8 FLAGS="--surround"`.
+- `PACK`: folder name inside `./packs`. Default in the Makefile: `rainy75-kailh-cocoa`.
+- `VOL`: `0.0-1.0`, default `1.0`.
+- `MOUSE`: a v2 pack with `"soundpack_type": "Mouse"`. Default: the first one in `./packs`.
+- `FLAGS`: extra flags, see below.
 
 macOS: grant Accessibility / Input Monitoring to your terminal, or keys are not detected.
+
+Without `make`:
+
+```
+cargo run --release -- [PACK] [VOLUME] [MOUSE_PACK] [--surround [--trackpad]]
+```
+
+`PACK` can also be a path to a pack folder (with `config.json`). Flags can go anywhere; positional arguments keep their order.
 
 ## Surround (optional, use headphones)
 
@@ -24,9 +37,9 @@ Off by default: sounds play as normal stereo. Add `--surround` to pan each sound
 the key sits on the keyboard (`A` in the left ear, `L` in the right, `Space` in the middle).
 
 ```
-cargo run --release                           # default sound
-cargo run --release -- --surround             # pan; mouse sounds on the right
-cargo run --release -- --surround --trackpad  # pan; mouse/trackpad sounds in front, a bit louder than keys
+make run                                  # default sound
+make run FLAGS="--surround"               # pan; mouse sounds on the right
+make run FLAGS="--surround --trackpad"    # pan; mouse/trackpad sounds in front, a bit louder than keys
 ```
 
 - The app cannot tell a trackpad from a mouse, so choose with `--trackpad` (only works with `--surround`).
@@ -38,3 +51,7 @@ cargo run --release -- --surround --trackpad  # pan; mouse/trackpad sounds in fr
 ## Sound packs
 
 Put packs in `./packs`. A v2 definition may add `"volume": 0.0-2.0` to scale one sound (our extension).
+
+## Credits
+
+The idea, the sound pack format and the packs come from [Mechvibes](https://mechvibes.com/) by [hainguyents13](https://github.com/hainguyents13/mechvibes). Each pack belongs to its own author.

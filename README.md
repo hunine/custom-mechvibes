@@ -17,7 +17,7 @@ make packs                                            # list packs in ./packs
 ```
 
 - `PACK`: folder name inside `./packs`. Default in the Makefile: `rainy75-kailh-cocoa`.
-- `VOL`: `0.0-1.0`, default `1.0`.
+- `VOL`: `0.0+` (above 1.0 boosts, may clip), default `1.5`.
 - `MOUSE`: a v2 pack with `"soundpack_type": "Mouse"`. Default: the first one in `./packs`.
 - `FLAGS`: extra flags, see below.
 

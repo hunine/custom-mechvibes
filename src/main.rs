@@ -246,7 +246,7 @@ fn main() {
     let flag = |f: &str| env::args().any(|a| a == f);
     let (surround, trackpad) = (flag("--surround"), flag("--trackpad"));
     let args: Vec<String> = env::args().filter(|a| !a.starts_with("--")).collect();
-    let volume: f32 = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(0.8);
+    let volume: f32 = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(1.5);
     // shortcut: packs dir is baked in at compile time, fine since this only runs on this machine.
     let packs = Path::new(env!("CARGO_MANIFEST_DIR")).join("packs");
     let mouse: Option<&'static Pack> = pick(args.get(3), &packs, true).map(|d| &*Box::leak(Box::new(load_pack(&d))));
@@ -280,8 +280,8 @@ fn main() {
             let _ = handle.play_raw(c.amplify(volume).convert_samples());
             return;
         }
-        // ChannelVolume sums the clip's channels, so halve it to average instead of clipping
-        let c = c.amplify(volume * 0.5);
+        // shortcut: no halving of summed channels (was volume * 0.5), so very loud packs may clip; lower VOLUME if so.
+        let c = c.amplify(volume);
         let (x, gain) = if name.starts_with("Mouse") {
             (if trackpad { TRACKPAD_X } else { MOUSE_X }, 1.0)
         } else {

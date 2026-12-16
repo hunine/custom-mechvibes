@@ -1,7 +1,7 @@
-# Usage: make run [PACK=<folder in packs/>] [VOL=0.0-1.0] [MOUSE=<mouse pack in packs/>] [FLAGS=--surround --trackpad]
+# Usage: make run [PACK=<folder in packs/>] [VOL=0.0+] [MOUSE=<mouse pack in packs/>] [FLAGS=--surround --trackpad]
 PACK  ?= rainy75-kailh-cocoa
 MOUSE ?=
-VOL  ?= 1.0
+VOL  ?= 1.5
 FLAGS ?=
 
 .PHONY: run build test install packs

@@ -1,11 +1,11 @@
 //! Custom Mechvibes: play mechanical keyboard sounds on key press (and release, if the pack has it).
-//! Usage: custom-mechvibes [PACK] [VOLUME 0.0-1.0] [MOUSE_PACK] [--trackpad]
+//! Usage: custom-mechvibes [PACK] [VOLUME 0.0-1.0] [MOUSE_PACK] [--surround [--trackpad]]
 //! PACK is a folder name inside ./packs or a path to a Mechvibes sound pack (config.json, v1 or v2).
 //! Without it, the first keyboard pack in ./packs is used; if there is none, a synthetic click.
 //! MOUSE_PACK is a v2 pack with "soundpack_type": "Mouse"; without it, the first one in ./packs.
 //! With no mouse pack, mouse buttons borrow a key's sound and the wheel is silent.
-//! Sounds are panned left/right by key position (constant-power pan); use headphones. PAN_WIDTH sets how far.
-//! Mouse sounds sit to the right (external mouse); with --trackpad they sit in front, closer than the keyboard.
+//! Default: plain stereo playback. With --surround, sounds are panned left/right by key position (constant-power
+//! pan; use headphones, PAN_WIDTH sets how far). Mouse sounds then sit to the right; with --trackpad, in front.
 //! Any v2 definition may add "volume": 0.0-2.0 to scale that one sound (our extension, default 1.0).
 
 use rdev::{Button, EventType, Key, listen};
@@ -243,8 +243,9 @@ fn synth_click(seed: u32) -> Clip {
 }
 
 fn main() {
-    let trackpad = env::args().any(|a| a == "--trackpad");
-    let args: Vec<String> = env::args().filter(|a| a != "--trackpad").collect();
+    let flag = |f: &str| env::args().any(|a| a == f);
+    let (surround, trackpad) = (flag("--surround"), flag("--trackpad"));
+    let args: Vec<String> = env::args().filter(|a| !a.starts_with("--")).collect();
     let volume: f32 = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(0.8);
     // shortcut: packs dir is baked in at compile time, fine since this only runs on this machine.
     let packs = Path::new(env!("CARGO_MANIFEST_DIR")).join("packs");
@@ -275,6 +276,10 @@ fn main() {
     };
     let mut last_wheel = Instant::now() - Duration::from_secs(1);
     let play = move |c: Clip, name: &str| {
+        if !surround {
+            let _ = handle.play_raw(c.amplify(volume).convert_samples());
+            return;
+        }
         // ChannelVolume sums the clip's channels, so halve it to average instead of clipping
         let c = c.amplify(volume * 0.5);
         let (x, gain) = if name.starts_with("Mouse") {

@@ -1,13 +1,16 @@
 //! Custom Mechvibes: play mechanical keyboard sounds on key press (and release, if the pack has it).
-//! Usage: custom-mechvibes [PACK] [VOLUME 0.0-1.0] [MOUSE_PACK]
+//! Usage: custom-mechvibes [PACK] [VOLUME 0.0-1.0] [MOUSE_PACK] [--trackpad]
 //! PACK is a folder name inside ./packs or a path to a Mechvibes sound pack (config.json, v1 or v2).
 //! Without it, the first keyboard pack in ./packs is used; if there is none, a synthetic click.
 //! MOUSE_PACK is a v2 pack with "soundpack_type": "Mouse"; without it, the first one in ./packs.
 //! With no mouse pack, mouse buttons borrow a key's sound and the wheel is silent.
+//! Sounds are panned left/right by key position (constant-power pan); use headphones. PAN_WIDTH sets how far.
+//! Mouse sounds sit to the right (external mouse); with --trackpad they sit in front, closer than the keyboard.
 //! Any v2 definition may add "volume": 0.0-2.0 to scale that one sound (our extension, default 1.0).
 
 use rdev::{Button, EventType, Key, listen};
 use rodio::buffer::SamplesBuffer;
+use rodio::source::ChannelVolume;
 use rodio::{Decoder, OutputStream, Source};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -75,6 +78,51 @@ fn mouse_key(b: Button) -> Key {
         Button::Right => Key::KeyJ,
         _ => Key::Space,
     }
+}
+
+/// How far the keyboard spreads across the stereo field: 0.0 = mono, 1.0 = edge keys fully in one ear.
+/// shortcut: rodio's own SpatialSink caps the left/right difference at 6 dB, too subtle to hear, so we pan ourselves.
+const PAN_WIDTH: f32 = 0.9;
+
+/// Constant-power (left, right) gains for a key; x in -1.0 ..= 1.0 is clamped.
+/// Keyboard is farther from the listener than the pointer (screen, keyboard, trackpad, person), so a bit quieter.
+const KEY_GAIN: f32 = 0.8;
+/// shortcut: rdev can't tell a trackpad from a mouse, so the user picks with --trackpad.
+const MOUSE_X: f32 = 0.5; // external mouse: right of the keyboard
+const TRACKPAD_X: f32 = 0.0; // trackpad: centred in front
+
+fn pan_gains(x: f32) -> [f32; 2] {
+    let a = (x * PAN_WIDTH).clamp(-1.0, 1.0);
+    let t = (a + 1.0) * std::f32::consts::FRAC_PI_4;
+    [t.cos(), t.sin()]
+}
+
+const ROWS: [(&str, f32); 4] = [
+    ("Backquote Digit1 Digit2 Digit3 Digit4 Digit5 Digit6 Digit7 Digit8 Digit9 Digit0 Minus Equal Backspace", 0.0),
+    ("Tab KeyQ KeyW KeyE KeyR KeyT KeyY KeyU KeyI KeyO KeyP BracketLeft BracketRight Backslash", 0.5),
+    ("CapsLock KeyA KeyS KeyD KeyF KeyG KeyH KeyJ KeyK KeyL Semicolon Quote Enter", 0.75),
+    ("ShiftLeft KeyZ KeyX KeyC KeyV KeyB KeyN KeyM Comma Period Slash ShiftRight", 1.25),
+];
+
+/// Horizontal position -1.0 (far left) ..= 1.0 (right edge of the main block); nav/numpad/mouse go beyond.
+fn key_x(name: &str) -> f32 {
+    for (row, stagger) in ROWS {
+        if let Some(i) = row.split_whitespace().position(|n| n == name) {
+            return (i as f32 + stagger) / 14.0 * 2.0 - 1.0;
+        }
+    }
+    match name {
+        "Space" => 0.0,
+        n if n.starts_with("Arrow") || n.starts_with("Numpad") => 1.3,
+        "Home" | "End" | "PageUp" | "PageDown" | "Insert" | "Delete" | "PrintScreen" => 1.15,
+        n if n.ends_with("Left") => -0.8,
+        n if n.ends_with("Right") => 0.8,
+        n => n.strip_prefix('F').and_then(|d| d.parse::<f32>().ok()).map_or(0.0, |f| (f - 6.5) / 6.5),
+    }
+}
+
+fn key_code(k: Key) -> &'static str {
+    KEYS.iter().find(|(key, _, _)| *key == k).map_or("", |(_, _, n)| *n)
 }
 
 fn decode(path: &Path) -> (Vec<i16>, u16, u32) {
@@ -195,7 +243,8 @@ fn synth_click(seed: u32) -> Clip {
 }
 
 fn main() {
-    let args: Vec<String> = env::args().collect();
+    let trackpad = env::args().any(|a| a == "--trackpad");
+    let args: Vec<String> = env::args().filter(|a| a != "--trackpad").collect();
     let volume: f32 = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(0.8);
     // shortcut: packs dir is baked in at compile time, fine since this only runs on this machine.
     let packs = Path::new(env!("CARGO_MANIFEST_DIR")).join("packs");
@@ -225,32 +274,41 @@ fn main() {
         None => borrow.map(sound),
     };
     let mut last_wheel = Instant::now() - Duration::from_secs(1);
-    let play = move |c: Clip| {
-        let _ = handle.play_raw(c.amplify(volume).convert_samples());
+    let play = move |c: Clip, name: &str| {
+        // ChannelVolume sums the clip's channels, so halve it to average instead of clipping
+        let c = c.amplify(volume * 0.5);
+        let (x, gain) = if name.starts_with("Mouse") {
+            (if trackpad { TRACKPAD_X } else { MOUSE_X }, 1.0)
+        } else {
+            (key_x(name), KEY_GAIN)
+        };
+        let g = pan_gains(x).map(|v| v * gain);
+        let _ = handle.play_raw(ChannelVolume::new(c, g.to_vec()).convert_samples());
     };
     listen(move |ev| match ev.event_type {
-        EventType::KeyPress(k) if held.insert(k) => play(sound(k).0),
+        EventType::KeyPress(k) if held.insert(k) => play(sound(k).0, key_code(k)),
         EventType::KeyRelease(k) if held.remove(&k) => {
             if let Some(up) = sound(k).1 {
-                play(up);
+                play(up, key_code(k));
             }
         }
         // mouse buttons don't auto-repeat, so no `held` check needed
         EventType::ButtonPress(b) => {
             if let Some(s) = mouse_sound(mouse_name(b).unwrap_or(""), Some(mouse_key(b))) {
-                play(s.0);
+                play(s.0, mouse_name(b).unwrap_or(""));
             }
         }
         EventType::ButtonRelease(b) => {
             if let Some(up) = mouse_sound(mouse_name(b).unwrap_or(""), Some(mouse_key(b))).and_then(|s| s.1) {
-                play(up);
+                play(up, mouse_name(b).unwrap_or(""));
             }
         }
         // throttled: trackpads and free-spin wheels send a flood of tiny scroll events
         EventType::Wheel { delta_y, .. } if delta_y != 0 && last_wheel.elapsed() >= Duration::from_millis(40) => {
             last_wheel = Instant::now();
-            if let Some(s) = mouse_sound(if delta_y > 0 { "MouseWheelUp" } else { "MouseWheelDown" }, None) {
-                play(s.0);
+            let wheel = if delta_y > 0 { "MouseWheelUp" } else { "MouseWheelDown" };
+            if let Some(s) = mouse_sound(wheel, None) {
+                play(s.0, wheel);
             }
         }
         _ => {}
@@ -268,6 +326,18 @@ mod tests {
         assert_eq!(apply_volume(vec![100, -100], &json!({"volume": 0.5})), vec![50, -50]);
         assert_eq!(apply_volume(vec![30000], &json!({"volume": 2.0})), vec![i16::MAX]);
         assert_eq!(apply_volume(vec![7], &json!([0, 10])), vec![7]); // v1 define: no volume
+    }
+
+    #[test]
+    fn keys_pan_left_to_right() {
+        let [l, r] = pan_gains(-1.0);
+        assert!(l > 0.99 && r < 0.1); // far-left key sits almost entirely in the left ear
+        let c = pan_gains(0.0);
+        assert!((c[0] - c[1]).abs() < 1e-6);
+        assert!(key_x("KeyA") < key_x("KeyG") && key_x("KeyG") < key_x("KeyL"));
+        assert_eq!(key_x("Space"), 0.0);
+        assert!(key_x("ControlLeft") < 0.0 && key_x("ArrowRight") > key_x("Slash"));
+        assert!(KEYS.iter().all(|(_, _, n)| key_x(n).abs() <= 1.7));
     }
 
     #[test]

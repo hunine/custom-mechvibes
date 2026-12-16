@@ -55,3 +55,7 @@ Put packs in `./packs`. A v2 definition may add `"volume": 0.0-2.0` to scale one
 ## Credits
 
 The idea, the sound pack format and the packs come from [Mechvibes](https://mechvibes.com/) by [hainguyents13](https://github.com/hainguyents13/mechvibes). Each pack belongs to its own author.
+
+## License
+
+[MIT](LICENSE). Sound packs are not included and keep their own authors' licenses.
